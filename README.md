@@ -30,5 +30,7 @@ Plasma beta, across 8 orders of magnitude, has no measurable effect on my solver
 The solver doesn't have numerical-accuracy failures, but more so computable intractability driven by the relative velocity between the 2 states, via the CFL condition.<br>
 The failure pattern is velocity-driven, not beta-driven, but it isn't fully explained by the difference between the left and right velocities alone: the data in the asymmetric velocity CSV file shows that outcomes depend on which side is moving fast, not just by how much they differ, and I haven't yet pinned down the exact mechanism. That's the next thing to investigate, not a settled result yet.
 
-To summarize: testing asymmetric velocities led to a CFL-driven stall. The solver can handle the physics, but took an infeasible amount of time handling extreme conditions. This is not a failure as much as it is a temporary flaw, but it is a necessary obstacle I must bypass.
+To summarize: testing asymmetric velocities led to a CFL-driven stall. The solver can handle the physics, but took an infeasible amount of time handling extreme conditions. This is not a failure as much as it is a temporary flaw, but it is a necessary obstacle I must bypass.<br>
 
+### Update - September 9th 2026
+I tried a specific anomalous case, where the left speed was 0.9 and the right speed was 0.99, to see what exactly was going on. That case made the solver produce results saying that the max speed was 10 quadrillion times the speed of light, which is laughably astronomical. By Newtonian mechanics, at that speed you could cross the entire universe in just 5 and a half minutes.
