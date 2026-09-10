@@ -321,10 +321,20 @@ SweepResult run_simulation(double P_left, double P_right, double By_left, double
         for(int i=0;i<N;i++){
             double lp, lm;
             physics.get_fast_wavespeeds(W[i].P, W[i].rho, W[i].B, W[i].v, lp, lm);
+
+            if((step_count < 10) && (std::abs(lp) > 1.0 || std::abs(lm) > 1.0)){
+                double v2 = W[i].v.norm_squared();
+                double a2 = physics.get_magnetosonic_speed_squared(W[i].P, W[i].rho, W[i].B, W[i].v);
+                std::cout << "  ANOMALY cell=" <<i<< " step="<<step_count<< " v2="<<v2<< " a2="<<a2<< " v2*a2="<<v2*a2<< " denom="<<(1.0-v2*a2) << " lp="<<lp<< " lm="<<lm<< "\n";
+            }
+
             max_speed = std::max({max_speed, std::abs(lp), std::abs(lm)});
         }
         if(!(max_speed > 0.0) || std::isnan(max_speed)){ completed = false; break; }
         double dt = CFL * dx / max_speed;
+        if(step_count % 1000 == 0 || step_count < 20){
+            std::cout << "step="<<step_count<< " t="<<t<< " dt="<<dt<< " max_speed="<<max_speed<< "\n";
+        }
         if(t + dt > t_end) dt = t_end - t;
 
         std::vector<Conserved> F(N+1);
@@ -378,6 +388,7 @@ int main(){
     std::ofstream outfile("beta_velocity_asymmetric_sweep_results.csv");
     outfile << "P_left,P_right,beta_left,vx_left,vx_right,floor_count,completed,max_iterations_seen,min_pressure_seen,step_count\n";
 
+    /*
     for(double scale : pressure_scales){
         for(double vL : velocities){
             for(double vR : velocities){
@@ -387,6 +398,13 @@ int main(){
             }
         }
     }
+    */
+
+    outfile << "testing for temporary anomalous case:\n";
+    SweepResult r = run_simulation(0.05, 0.005, 1.0, -1.0, 0.99, 0.9);
+    outfile << r.P_left <<","<< r.P_right <<","<< r.beta_left <<","<< r.vx_left <<","<< r.vx_right <<","<< r.floor_count <<","<< r.completed <<","<< r.max_iterations_seen <<","
+                        << r.min_pressure_seen <<","<<  r.step_count<<"\n";
+
     outfile.close();
 
     return 0;
