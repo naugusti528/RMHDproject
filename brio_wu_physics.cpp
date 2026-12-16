@@ -1,10 +1,16 @@
 //file for physics of brio wu shock tube
-//what we're going to do here is use an HLLE solver for this
 
 #include <cmath>
 #include <iostream>
 #include <fstream>
 #include <limits>
+#include <vector>
+#include <algorithm>
+
+// OpenMP header. The #ifdef guard means the file still compiles as plain serial C++
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 struct Vector3D{
     double vector[3];
@@ -288,7 +294,10 @@ void run_unit_tests(Brio_Wu_Physics& physics, GridCell& left_state){
     std::cout << "F_Sx = " << F_riemann.S.vector[0] << "\n";
 }
 
-SweepResult run_simulation(double P_left, double P_right, double By_left, double By_right, double vx_left, double vx_right, int N = 400, double CFL = 0.4, double t_end = 0.2){
+SweepResult run_simulation(double P_left, double P_right, double By_left, double By_right, double vx_left, double vx_right, int N = 400, double CFL = 0.4, double t_end = 0.2, bool verbose = true){
+    // verbose: print step logs and anomaly reports. The parallel sweep turns this OFF.
+    // std::cout is one shared stream; if 2+ threads print at once, their lines interleave into garbage (no crash, but unreadable)
+    // Single debug runs keep it on.
     Brio_Wu_Physics physics;
     double x_min = -0.5, x_max = 0.5;
     double dx = (x_max - x_min) / N;
@@ -322,7 +331,7 @@ SweepResult run_simulation(double P_left, double P_right, double By_left, double
             double lp, lm;
             physics.get_fast_wavespeeds(W[i].P, W[i].rho, W[i].B, W[i].v, lp, lm);
 
-            if((step_count < 10) && (std::abs(lp) > 1.0 || std::abs(lm) > 1.0)){
+            if(verbose && (step_count < 10) && (std::abs(lp) > 1.0 || std::abs(lm) > 1.0)){
                 double v2 = W[i].v.norm_squared();
                 double a2 = physics.get_magnetosonic_speed_squared(W[i].P, W[i].rho, W[i].B, W[i].v);
                 std::cout << "  ANOMALY cell=" <<i<< " step="<<step_count<< " v2="<<v2<< " a2="<<a2<< " v2*a2="<<v2*a2<< " denom="<<(1.0-v2*a2) << " lp="<<lp<< " lm="<<lm<< "\n";
@@ -332,7 +341,7 @@ SweepResult run_simulation(double P_left, double P_right, double By_left, double
         }
         if(!(max_speed > 0.0) || std::isnan(max_speed)){ completed = false; break; }
         double dt = CFL * dx / max_speed;
-        if(step_count % 1000 == 0 || step_count < 20){
+        if(verbose && (step_count % 1000 == 0 || step_count < 20)){
             std::cout << "step="<<step_count<< " t="<<t<< " dt="<<dt<< " max_speed="<<max_speed<< "\n";
         }
         if(t + dt > t_end) dt = t_end - t;
@@ -370,8 +379,8 @@ SweepResult run_simulation(double P_left, double P_right, double By_left, double
     return SweepResult{P_left, P_right, By_left, By_right, vx_left, vx_right, beta_left, floor_count, completed, max_iterations_seen, min_pressure_seen, step_count};
 }
 
+
 int main(){
-    
     Brio_Wu_Physics physics;
     GridCell left_state;
     left_state.rho = 1.0;
@@ -385,33 +394,51 @@ int main(){
     // each scale multiplies the baseline P_left=0.05, P_right=0.005 -- lower scale = lower beta
     std::vector<double> velocities = {-0.9, -0.5, 0.0, 0.5, 0.9, 0.99};
 
+    // 576 independent "exams" handed out to several "graders" at once: OpenMP in action
+
+    const int n_P = (int)pressure_scales.size();  // 16 pressure scales
+    const int n_v = (int)velocities.size();       // 6 velocities
+    const int n_runs = n_P * n_v * n_v;           // 16 * 6 * 6 = 576 runs total
+
+    // Each thread writes only to results[run], its own slot, so no two threads ever write
+    // the same memory: no race condition, and no lock (mutex) is needed.
+    std::vector<SweepResult> results(n_runs);
+
+    // Timer start. omp_get_wtime() returns wall-clock seconds, which is what we care
+    // about for speedup (CPU time would add up all threads and hide the gain).
+    #ifdef _OPENMP
+    double t_start = omp_get_wtime();
+    #endif
+    
+    #pragma omp parallel for schedule(dynamic, 1)
+    for(int run = 0; run < n_runs; run++){
+        int p = run / (n_v * n_v);        // which pressure scale
+        int a = (run / n_v) % n_v;        // which left velocity
+        int b = run % n_v;                // which right velocity
+
+        double scale = pressure_scales[p];
+        double vL = velocities[a];
+        double vR = velocities[b];
+
+        // verbose=false so threads don't interleave their printouts
+        results[run] = run_simulation(0.05*scale, 0.005*scale, 1.0, -1.0, vL, vR, 400, 0.4, 0.2, false);
+    }   // <- implicit barrier: no thread continues past this point until ALL 576 runs are done
+
+    #ifdef _OPENMP
+    double elapsed = omp_get_wtime() - t_start;
+    std::cout << "\nSweep: " << n_runs << " runs on " << omp_get_max_threads() << " threads in " << elapsed << " s\n";
+    #endif
+
     std::ofstream outfile("beta_velocity_asymmetric_sweep_results.csv");
     outfile << "P_left,P_right,beta_left,vx_left,vx_right,floor_count,completed,max_iterations_seen,min_pressure_seen,step_count\n";
-
-    /*
-    for(double scale : pressure_scales){
-        for(double vL : velocities){
-            for(double vR : velocities){
-                SweepResult r = run_simulation(0.05*scale, 0.005*scale, 1.0, -1.0, vL, vR);
-                outfile << r.P_left <<","<< r.P_right <<","<< r.beta_left <<","<< r.vx_left <<","<< r.vx_right <<","<< r.floor_count <<","<< r.completed <<","<< r.max_iterations_seen <<","
-                        << r.min_pressure_seen <<","<<  r.step_count<<"\n";
-            }
-        }
+    int n_stalled = 0;  // tracks # of runs that hit max_steps or produced NaN (completed == false)
+    for(const SweepResult& r : results){
+        outfile << r.P_left <<","<< r.P_right <<","<< r.beta_left <<","<< r.vx_left <<","<< r.vx_right <<","<< r.floor_count <<","<< r.completed <<","<< r.max_iterations_seen <<","
+                << r.min_pressure_seen <<","<<  r.step_count<<"\n";
+        if(!r.completed) n_stalled++;
     }
-    */
-
-    outfile << "testing for temporary anomalous case:\n";
-    SweepResult r = run_simulation(0.05, 0.005, 1.0, -1.0, 0.99, 0.9);
-    outfile << r.P_left <<","<< r.P_right <<","<< r.beta_left <<","<< r.vx_left <<","<< r.vx_right <<","<< r.floor_count <<","<< r.completed <<","<< r.max_iterations_seen <<","
-                        << r.min_pressure_seen <<","<<  r.step_count<<"\n";
-
     outfile.close();
+    std::cout << "Runs that did not complete: " << n_stalled << " / " << n_runs << "\n";
 
     return 0;
 }
-
-
-// possible research paper directions:
-// -- shock unstable regimes, unphysical oscillations, what magnetic-thermal ratio (beta) fails the solver
-// -- affect of magnetic fields on dynamics: reduce B field to near 0 to reduce to hydrodynamics, to see affects of B field
-// -- existence of convergence of compound wave: does it sharpen/lessen with higher resolution?
