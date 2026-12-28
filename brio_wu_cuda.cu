@@ -23,14 +23,9 @@
 #include <cfloat>          // DBL_MAX
 #include <cuda_runtime.h>  // the CUDA runtime API: cudaMalloc, cudaMemcpy, kernel launches, events
 
-// HD marks a function as compiled TWICE: once for the CPU (__host__) and once for the GPU (__device__).
-// This is the key trick of the port: the physics is written ONCE and the CPU reference and the GPU
-// kernels call literally the same code. So any CPU/GPU difference comes from HOW it runs,
-// not from two copies of the physics drifting apart.
 #define HD __host__ __device__
 
-// Every CUDA API call returns an error code. Kernels and copies fail SILENTLY unless you check,
-// so this macro wraps each call, prints the file and line, and stops the program on any error.
+// this macro wraps each call, prints the file and line, and stops the program on any silent error
 #define CUDA_CHECK(call) do {                                                     \
     cudaError_t err_ = (call);                                                     \
     if (err_ != cudaSuccess) {                                                     \
@@ -40,13 +35,10 @@
     }                                                                              \
 } while (0)
 
-// Threads per block. 256 is a standard choice: a multiple of the 32-thread warp size, and a power
-// of two, which the tree reductions below require (they halve the active threads each round).
+// 8 * [warp size], makes it easier for tree reductions
 constexpr int BLOCK = 256;
 
-// =====================================================================================
-// Data structures: identical to brio_wu_physics.cpp, with HD added to the member functions
-// =====================================================================================
+// ------ CUDA implementation below. basically same thing as the other, but with HD instead -------
 
 struct Vector3D{
     double vector[3];
@@ -76,19 +68,9 @@ struct SweepResult{              // one row of the sweep CSV
     int step_count;
 };
 
-// The CPU code uses std::max({a,b,c}) and std::min({a,b,c}). Those are not callable on the GPU,
-// and fmax/fmin treat NaN differently. These helpers copy std::max/std::min's exact behaviour:
-// keep the first value, replace it only if a later one compares strictly greater (or less).
-// A NaN never compares greater, so it is skipped, exactly as on the CPU. Matching this matters:
-// it is what lets the GPU sweep reproduce the CPU CSV.
+// helper functions for finding max/min in CUDA
 HD inline double max3(double a, double b, double c){ double r = a; if (r < b) r = b; if (r < c) r = c; return r; }
 HD inline double min3(double a, double b, double c){ double r = a; if (b < r) r = b; if (c < r) r = c; return r; }
-
-// =====================================================================================
-// Physics: same equations as the CPU class. Changes are mechanical only:
-//   HD on every method, std::sqrt -> sqrt, std::abs -> fabs, std::min/max({...}) -> min3/max3,
-//   and the lambda inside cons2prim became the member function c2p_residual.
-// =====================================================================================
 
 class Brio_Wu_Physics{
     public:
@@ -154,8 +136,8 @@ class Brio_Wu_Physics{
             return U;
         }
 
-        // The residual function from cons2prim. On the CPU it was a lambda capturing S2, B2, SdotB and U.
-        // Here the captured values are passed explicitly; the arithmetic is unchanged, line for line.
+        // residual function from cons2prim. On CPU it was a lambda capturing S2, B2, SdotB and U.
+        // Here the captured values are passed explicitly but everything else is identical.
         HD double c2p_residual(double Wt, double S2, double B2, double SdotB, double D, double tau,
                                double& P_out, double& v2_out) const {
             double v2 = (S2*Wt*Wt + SdotB*SdotB*(2.0*Wt + B2)) / (Wt*Wt*(Wt+B2)*(Wt+B2));
@@ -169,8 +151,7 @@ class Brio_Wu_Physics{
             return Wt + B2 - P - 0.5*b2 - D - tau;
         }
 
-        // Newton-Raphson recovery of primitives. On the GPU each thread runs its OWN Newton loop for its
-        // own cell. Cells needing more iterations keep their warp busy longer (see "warp divergence" notes).
+        // Newton-Raphson recovery of primitives. On the GPU each thread runs its own Newton loop for its own cell
         HD bool cons2prim(const Conserved& U, GridCell& out, int& iterations,
                           double tol = 1e-10, int max_iter = 50) const {
             double S2 = U.S.norm_squared();
@@ -273,10 +254,8 @@ HD inline void make_states(double P_left, double P_right, double By_left, double
     R.rho = 0.125; R.P = P_right; R.v = Vector3D{{vx_right,0,0}}; R.B = Vector3D{{0.75, By_right, 0.0}};
 }
 
-// =====================================================================================
-// CPU REFERENCE: the original run_simulation loop, calling the same HD physics as the GPU.
-// Used to validate the GPU and to time the CPU in the benchmark. (Debug printing removed.)
-// =====================================================================================
+// CPU REFERENCE: the original run_simulation loop, calling the same HD physics as the GPU
+// Used to validate the GPU and to time the CPU in the benchmark
 SweepResult run_simulation_cpu(double P_left, double P_right, double By_left, double By_right,
                                double vx_left, double vx_right, int N, double CFL, double t_end,
                                int max_steps, std::vector<GridCell>* final_grid = nullptr){
@@ -309,16 +288,13 @@ SweepResult run_simulation_cpu(double P_left, double P_right, double By_left, do
     return SweepResult{P_left, P_right, By_left, By_right, vx_left, vx_right, beta_left, floor_count, completed, max_it, min_P, step_count};
 }
 
-// =====================================================================================
 // PHASE 1: one simulation, one GPU thread per cell, three kernels per timestep
-// =====================================================================================
-//
-// Why THREE kernels and not one? Cell i's update needs the flux at face i+1, which depends on
-// cell i+1's state. A thread can't safely read its neighbour's state while that neighbour might be
-// overwriting it. Threads in different blocks have no cheap way to wait for each other inside a
-// kernel, but the END of a kernel is a guaranteed grid-wide finish line: every launch on the same
-// stream starts only after the previous one has fully completed. So each stage that needs ALL
-// cells from the previous stage becomes its own kernel:
+// Why 3 kernels and not just 1?
+// Cell i's update needs the flux at face i+1, which depends on cell i+1's state.
+// A thread can't safely read its neighbour's state while that neighbour might be overwriting it.
+// Threads in different blocks have no cheap way to wait for each other inside a kernel.
+// But the end of a kernel is guaranteed to have finished cells because every launch on the same
+// stream starts only after the previous one has fully completed
 //   1. wavespeeds + max reduction -> dt      (needs every cell before anyone can pick dt)
 //   2. fluxes at all N+1 faces               (needs every cell's state)
 //   3. update + cons2prim, fused             (cell i only needs F[i], F[i+1] and its own U[i])
